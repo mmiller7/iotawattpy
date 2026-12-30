@@ -1,0 +1,26 @@
+{
+    "config": {
+        "error": {
+            "cannot_connect": "Forbindelse mislykkedes",
+            "invalid_auth": "Ugyldig godkendelse",
+            "unknown": "Uventet fejl"
+        },
+        "step": {
+            "auth": {
+                "data": {
+                    "password": "Adgangskode",
+                    "username": "Brugernavn"
+                },
+                "description": "IoTaWatt-enheden kr\u00e6ver godkendelse. Indtast brugernavn og adgangskode, og v\u00e6lg Indsend."
+            },
+            "user": {
+                "data": {
+                    "host": "V\u00e6rt"
+                },
+                "data_description": {
+                    "host": "V\u00e6rtsnavnet eller IP-adressen p\u00e5 din IoTaWatt-enhed."
+                }
+            }
+        }
+    }
+}

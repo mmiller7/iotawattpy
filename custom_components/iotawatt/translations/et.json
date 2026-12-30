@@ -16,6 +16,9 @@
             "user": {
                 "data": {
                     "host": "Host"
+                },
+                "data_description": {
+                    "host": "IoTaWatt-seadme hostinimi v\u00f5i IP-aadress."
                 }
             }
         }

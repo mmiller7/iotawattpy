@@ -1,0 +1,26 @@
+{
+    "config": {
+        "error": {
+            "cannot_connect": "Non se puido conectar",
+            "invalid_auth": "Autenticaci\u00f3n non v\u00e1lida",
+            "unknown": "Erro inesperado"
+        },
+        "step": {
+            "auth": {
+                "data": {
+                    "password": "Contrasinal",
+                    "username": "Nome de usuario"
+                },
+                "description": "O dispositivo IoTawatt require autenticaci\u00f3n. Introduce o nome de usuario e o contrasinal e selecciona o bot\u00f3n Enviar."
+            },
+            "user": {
+                "data": {
+                    "host": "Host"
+                },
+                "data_description": {
+                    "host": "O nome do host ou o enderezo IP do teu dispositivo IoTaWatt."
+                }
+            }
+        }
+    }
+}

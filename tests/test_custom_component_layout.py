@@ -1,7 +1,4 @@
-"""Layout/consistency tests for the bundled HA custom component in this repo.
-
-Ensures custom_components/iotawatt is directly copyable into HA /config/custom_components
-on a new install, with the bundled iotawattpy library matching the repo's library.
+"""Layout/consistency tests for custom_components/iotawatt on branch ha2026.12.4.
 
 Runs with pytest or plain `python tests/test_custom_component_layout.py` (stdlib only).
 """
@@ -22,15 +19,15 @@ def test_bundled_library_matches_root_library():
     for fname in root_py:
         a = open(os.path.join(ROOT_LIB, fname), "rb").read()
         b = open(os.path.join(BUNDLED_LIB, fname), "rb").read()
-        assert a == b, f"Bundled library file {fname} is out of sync with root iotawattpy/{fname}"
+        assert a == b, f"Bundled library file {fname} out of sync with root iotawattpy/{fname}"
 
 
 def test_manifest_and_json_files_valid():
     cc_readme = os.path.join(REPO_ROOT, "custom_components", "iotawatt_readme.md")
-    assert os.path.isfile(cc_readme), "custom_components/iotawatt_readme.md provenance doc missing"
+    assert os.path.isfile(cc_readme), "custom_components/iotawatt_readme.md missing"
     readme_text = open(cc_readme).read()
-    assert "mmiller7/home-assistant-core" in readme_text
-    assert "mmiller7/iotawattpy" in readme_text
+    assert "2026.12.4" in readme_text
+    assert "ha-iotawattpy" in readme_text
 
     manifest = json.load(open(os.path.join(CC_DIR, "manifest.json")))
     assert manifest["domain"] == "iotawatt"
@@ -39,8 +36,7 @@ def test_manifest_and_json_files_valid():
 
     json.load(open(os.path.join(CC_DIR, "strings.json")))
     trans_dir = os.path.join(CC_DIR, "translations")
-    en_file = os.path.join(trans_dir, "en.json")
-    assert os.path.isfile(en_file), "translations/en.json missing for custom component"
+    assert os.path.isfile(os.path.join(trans_dir, "en.json"))
     for fname in os.listdir(trans_dir):
         if fname.endswith(".json"):
             json.load(open(os.path.join(trans_dir, fname)))
@@ -64,13 +60,16 @@ def test_integration_sources_compile_and_use_bundled_imports():
 
     sensor_text = open(os.path.join(CC_DIR, "sensor.py")).read()
     assert "from .iotawattpy.sensor import Sensor" in sensor_text
-    # Preserve custom unique_id scheme (zero entity-registry churn on upgrades)
-    assert "f\"{data.hub_mac_address}-input-{data.getChannel()}-{data.getUnit()}\"" in sensor_text
-    assert "f\"{data.hub_mac_address}-output-{data.getSourceName()}\"" in sensor_text
+    assert 'f"{data.hub_mac_address}-input-{data.getChannel()}-{data.getUnit()}"' in sensor_text
+    assert 'f"{data.hub_mac_address}-output-{data.getSourceName()}"' in sensor_text
 
     coord_text = open(os.path.join(CC_DIR, "coordinator.py")).read()
     assert "from .iotawattpy.iotawatt import Iotawatt" in coord_text
     assert "REFRESH_RATE = 5" in coord_text
+    assert "timespan=REFRESH_RATE" in coord_text
+
+    const_text = open(os.path.join(CC_DIR, "const.py")).read()
+    assert "httpx.HTTPError" in const_text and "httpx2.HTTPError" in const_text
 
 
 if __name__ == "__main__":

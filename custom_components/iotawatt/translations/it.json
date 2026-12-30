@@ -11,11 +11,14 @@
                     "password": "Password",
                     "username": "Nome utente"
                 },
-                "description": "Il dispositivo IoTawatt richiede l'autenticazione. Inserisci il nome utente e la password e fai clic sul pulsante Invia."
+                "description": "Il dispositivo IoTawatt richiede l'autenticazione. Inserisci il nome utente e la password e seleziona il pulsante Invia."
             },
             "user": {
                 "data": {
                     "host": "Host"
+                },
+                "data_description": {
+                    "host": "Il nome host o l'indirizzo IP del tuo dispositivo IoTaWatt."
                 }
             }
         }

@@ -11,11 +11,14 @@
                     "password": "Passwort",
                     "username": "Benutzername"
                 },
-                "description": "Das IoTawatt-Ger\u00e4t erfordert eine Authentifizierung. Bitte gib den Benutzernamen und das Passwort ein und klicke auf die Schaltfl\u00e4che Senden."
+                "description": "Das IoTawatt-Ger\u00e4t erfordert eine Authentifizierung. Bitte gib den Benutzernamen und das Passwort ein und dr\u00fccke auf den **OK**-Knopf."
             },
             "user": {
                 "data": {
                     "host": "Host"
+                },
+                "data_description": {
+                    "host": "Der Hostname oder die IP-Adresse deines IoTaWatt-Ger\u00e4ts."
                 }
             }
         }

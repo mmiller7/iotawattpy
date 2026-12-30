@@ -14,7 +14,7 @@
             },
             "user": {
                 "data": {
-                    "host": "Nazwa hosta lub adres IP"
+                    "host": "Host"
                 }
             }
         }

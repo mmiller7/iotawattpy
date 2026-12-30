@@ -1,7 +1,7 @@
 {
     "config": {
         "error": {
-            "cannot_connect": "Nem siker\u00fclt csatlakozni",
+            "cannot_connect": "Sikertelen csatlakoz\u00e1s",
             "invalid_auth": "\u00c9rv\u00e9nytelen hiteles\u00edt\u00e9s",
             "unknown": "V\u00e1ratlan hiba"
         },
@@ -11,11 +11,14 @@
                     "password": "Jelsz\u00f3",
                     "username": "Felhaszn\u00e1l\u00f3n\u00e9v"
                 },
-                "description": "Az IoTawatt eszk\u00f6z hiteles\u00edt\u00e9st ig\u00e9nyel. K\u00e9rj\u00fck, adja meg felhaszn\u00e1l\u00f3nev\u00e9t \u00e9s jelszav\u00e1t, majd kattintson a K\u00fcld\u00e9s gombra."
+                "description": "Az IoTawatt eszk\u00f6z hiteles\u00edt\u00e9st ig\u00e9nyel. K\u00e9rj\u00fck, adja meg a felhaszn\u00e1l\u00f3nevet \u00e9s a jelsz\u00f3t, majd v\u00e1lassza a Mehet gombot."
             },
             "user": {
                 "data": {
-                    "host": "Gazdag\u00e9p"
+                    "host": "Hoszt"
+                },
+                "data_description": {
+                    "host": "Az IoTaWatt-eszk\u00f6z g\u00e9pneve vagy IP-c\u00edme."
                 }
             }
         }

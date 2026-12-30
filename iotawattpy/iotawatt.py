@@ -1,7 +1,10 @@
-from datetime import datetime, timedelta, timezone
+"""High-level interface to an IoTaWatt energy monitoring device."""
 
-import json
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
 import logging
+from typing import Any
 
 import httpx
 
@@ -10,122 +13,151 @@ from .sensor import Sensor
 
 LOGGER = logging.getLogger(__name__)
 
-# Re-fetch input/output/series metadata every N polls (~5 min at a 5s poll interval)
+_HTTP_UNAUTHORIZED = 401
+_ROUND_SECONDS = 5
+# Re-fetch input/output/series metadata every N polls (~5 min at a 5s interval)
 # and once at startup. Value queries use cached metadata between refreshes.
 METADATA_REFRESH_POLLS = 60
+# The device only parses UNIX times of exactly 10 digits (i.e. after
+# 2001-09-09). Earlier keys fall back to a date the device clamps to the
+# oldest datalog record.
+_MIN_DATALOG_KEY = 1_000_000_000
+_DATALOG_FALLBACK_BEGIN = "2000-01-01"
 
 
 class Iotawatt:
-
-    """Creates an Iotawatt object that represents the physical hardware"""
-
-    """with sensors connected to it"""
+    """Represent a physical IoTaWatt device and its connected sensors."""
 
     def __init__(
         self,
-        device_name,
-        ip,
+        device_name: str,
+        ip: str,
         websession: httpx.AsyncClient,
-        username=None,
-        password=None,
-        integratedInterval="y",
-    ):
+        username: str | None = None,
+        password: str | None = None,
+        integratedInterval: str = "y",
+        includeNonTotalSensors: bool = True,
+        includeLifetimeSensors: bool = False,
+        includeTotalSensors: bool = True,
+        integrateReactiveSensors: bool = False,
+    ) -> None:
+        """Initialize the device wrapper.
+
+        :param device_name: Friendly name for the device.
+        :param ip: IP address or hostname of the IoTaWatt.
+        :param websession: Shared httpx async client.
+        :param username: Optional digest-auth username.
+        :param password: Optional digest-auth password.
+        :param integratedInterval: Period for integrated WattHour queries.
+        :param includeNonTotalSensors: Whether to add per-period energy sensors.
+        :param includeLifetimeSensors: Whether to add energy sensors integrating
+            since the start of the device datalog. These are monotonically
+            increasing meter readings independent of any reset period.
+        :param includeTotalSensors: Whether to add energy sensors integrating
+            since the start of the current period (integratedInterval).
+            Disabling this also skips the corresponding device query.
+        :param integrateReactiveSensors: Whether VARh sensors report reactive
+            energy integrated since the start of the device datalog instead
+            of the reactive energy of the last update interval.
+        """
         self._device_name = device_name
         self._ip = ip
         self._connection = Connection(websession, self._ip)
         self._username = username
         self._password = password
         self._integratedInterval = integratedInterval
-        self._lastUpdateTime = None
+        self._includeNonTotalSensors = includeNonTotalSensors
+        self._includeLifetimeSensors = includeLifetimeSensors
+        self._includeTotalSensors = includeTotalSensors
+        self._integrateReactiveSensors = integrateReactiveSensors
+        self._lastUpdateTime: datetime | None = None
+        self._datalogStart: int | None = None
+        self._cached_inputs: list[dict[str, Any]] | None = None
+        self._cached_outputs: list[dict[str, Any]] | None = None
+        self._cached_series: list[dict[str, Any]] | None = None
+        self._metadata_polls_since_refresh: int = 0
 
-        self._cached_inputs = None
-        self._cached_outputs = None
-        self._cached_series = None
-        self._metadata_polls_since_refresh = 0
-
-        self._sensors = {}
-        self._sensors["sensors"] = {}
+        self._sensors: dict[str, dict[str, Sensor]] = {"sensors": {}}
 
         self._macAddress = ""
         self._getMACFlag = False
 
-    """If Authentication is enabled, test the connection"""
-
-    async def connect(self):
-        url = "http://{}/status?wifi=yes".format(self._ip)
+    async def connect(self) -> bool:
+        """Test the connection and capture the device MAC address."""
+        url = f"http://{self._ip}/status?wifi=yes"
         results = await self._connection.get(url, self._username, self._password)
-        if results == None:
-            return False
         if results.status_code == httpx.codes.OK:
-            try:
-                jsonResults = results.json()
-            except json.JSONDecodeError:
-                raise
-
-            try:
-                self._macAddress = jsonResults["wifi"]["mac"].replace(":", "")
-                LOGGER.debug("MAC: %s", self._macAddress)
-            except KeyError:
-                raise
-            self._getMACFlag = True
+            jsonResults = results.json()
+            self._macAddress = jsonResults["wifi"]["mac"].replace(":", "")
+            LOGGER.debug("MAC: %s", self._macAddress)
             return True
-        elif results.status_code == 401:
+        if results.status_code == _HTTP_UNAUTHORIZED:
             return False
-        else:
-            results.raise_for_status()
+        results.raise_for_status()
+        return False
 
-    """Returns an array of Sensor objects"""
-
-    def getSensors(self):
+    def getSensors(self) -> dict[str, dict[str, Sensor]]:
+        """Return the dict of known sensors."""
         return self._sensors
 
-    """Retrieves sensor data and updates the Sensor objects"""
+    async def update(
+        self, timespan: int = 30, lastUpdate: datetime | None = None
+    ) -> None:
+        """Refresh sensor values from the device.
 
-    async def update(self, timespan=30, lastUpdate=None):
+        Raises ``httpx.HTTPError`` if the device cannot be reached or rejects
+        the request (e.g. an authentication failure surfaces as a 401).
+        """
         if not self._getMACFlag:
             if not await self.connect():
-                return False
-        return await self._refreshSensors(timespan, lastUpdate)
+                url = f"http://{self._ip}/status?wifi=yes"
+                request = httpx.Request("GET", url)
+                msg = "Authentication with the IoTaWatt device failed"
+                raise httpx.HTTPStatusError(
+                    msg,
+                    request=request,
+                    response=httpx.Response(httpx.codes.UNAUTHORIZED, request=request),
+                )
+            self._getMACFlag = True
+        await self._refreshSensors(timespan, lastUpdate)
 
-    """Retrieve the last update time"""
-
-    def getLastUpdateTime(self):
+    def getLastUpdateTime(self) -> datetime | None:
+        """Return the timestamp of the last successful update."""
         return self._lastUpdateTime
 
-    """Private helper functions"""
-
-    """Retrieves list of Inputs and Outputs and associated Status from the IoTaWatt"""
-
-    async def _getInputsandOutputs(self):
-        url = "http://{}/status?inputs=yes&outputs=yes".format(self._ip)
+    async def _getInputsandOutputs(self) -> httpx.Response:
+        """Fetch the inputs and outputs status from the device."""
+        url = f"http://{self._ip}/status?inputs=yes&outputs=yes"
         response = await self._connection.get(url, self._username, self._password)
-        if response is not None:
-            response.raise_for_status()
+        response.raise_for_status()
         return response
 
     def _createOrUpdateSensor(
         self,
-        sensors,
-        entity,
-        channel_nbr,
-        base_name,
-        type,
-        unit,
-        suffix=None,
-        fromStart=False,
-    ):
+        sensors: dict[str, Sensor],
+        entity: str,
+        channel_nbr: str,
+        base_name: str,
+        io_type: str,
+        unit: str,
+        suffix: str | None = None,
+        fromStart: bool = False,
+        lifetime: bool = False,
+    ) -> None:
+        """Create or update a single sensor entry."""
         if entity not in sensors:
-            LOGGER.debug("%s: Creating Channel sensor %s", type, entity)
+            LOGGER.debug("%s: Creating Channel sensor %s", io_type, entity)
             sensors[entity] = Sensor(
                 channel_nbr,
                 base_name,
                 suffix,
-                type,
+                io_type,
                 unit,
                 None,
                 None,
                 self._macAddress,
                 fromStart,
+                lifetime,
             )
         else:
             sensor = sensors[entity]
@@ -134,29 +166,61 @@ class Iotawatt:
             sensor.setUnit(unit)
             sensor.setSensorID(self._macAddress)
             sensor.setFromStart(fromStart)
+            sensor.setLifetime(lifetime)
 
     def _createOrUpdateSensorSet(
-        self, sensors, entity, channel_nbr, base_name, type, unit
-    ):
-        self._createOrUpdateSensor(sensors, entity, channel_nbr, base_name, type, unit)
+        self,
+        sensors: dict[str, Sensor],
+        entity: str,
+        channel_nbr: str,
+        base_name: str,
+        io_type: str,
+        unit: str,
+    ) -> None:
+        """Create or update a power sensor and its derived energy sensors."""
+        self._createOrUpdateSensor(
+            sensors, entity, channel_nbr, base_name, io_type, unit
+        )
 
-        # Also add an Energy-today sensor (integral of Power since start of day)
-        # for all Power sensors. The former interval-based entity + "_energy"
-        # sensor is intentionally not created: it shared the same unique_id as
-        # _total_energy and HA rejects entities with duplicate unique_ids.
+        # Also add Energy sensors (the integral of Power) for all Power sensors
         if unit == "Watts":
-            self._createOrUpdateSensor(
-                sensors,
-                entity + "_total_energy",
-                channel_nbr,
-                base_name,
-                type,
-                "WattHours",
-                suffix=".wh",
-                fromStart=True,
-            )
+            if self._includeTotalSensors:
+                self._createOrUpdateSensor(
+                    sensors,
+                    entity + "_total_energy",
+                    channel_nbr,
+                    base_name,
+                    io_type,
+                    "WattHours",
+                    suffix=".wh",
+                    fromStart=True,
+                )
+            if self._includeNonTotalSensors:
+                self._createOrUpdateSensor(
+                    sensors,
+                    entity + "_energy",
+                    channel_nbr,
+                    base_name,
+                    io_type,
+                    "WattHours",
+                    suffix=".wh",
+                )
+            if self._includeLifetimeSensors:
+                self._createOrUpdateSensor(
+                    sensors,
+                    entity + "_lifetime_energy",
+                    channel_nbr,
+                    base_name,
+                    io_type,
+                    "WattHours",
+                    suffix=".wh",
+                    lifetime=True,
+                )
 
-    async def _refreshSensors(self, timespan, lastUpdate):
+    async def _refreshSensors(  # noqa: C901, PLR0912, PLR0915
+        self, timespan: int, lastUpdate: datetime | None
+    ) -> None:
+        """Fetch the latest sensor values and update local state."""
         sensors = self._sensors["sensors"]
 
         self._metadata_polls_since_refresh += 1
@@ -167,205 +231,316 @@ class Iotawatt:
         if needs_metadata:
             try:
                 response = await self._getInputsandOutputs()
-                query = (
-                    await self._getQueryShowSeries()
-                    if response is not None
-                    else None
-                )
-            except httpx.HTTPError:
+                results: dict[str, Any] = response.json()
+                query_response = await self._getQueryShowSeries()
+                query_json: dict[str, Any] = query_response.json()
+            except Exception:
+                # Warm-cache metadata refresh failures fall back to cached metadata;
+                # only propagate on cold start when no metadata is cached yet.
                 if self._cached_inputs is None:
                     raise
-                LOGGER.debug("Metadata refresh HTTP error; using cached", exc_info=True)
-                response = query = None
-
-            if response is not None and query is not None:
-                results = json.loads(response.text)
+                LOGGER.debug("Metadata refresh failed; using cached metadata", exc_info=True)
+            else:
                 LOGGER.debug("IOResults: %s", results)
-                query_json = json.loads(query.text)
                 LOGGER.debug("Query: %s", query_json)
-
                 self._cached_inputs = results["inputs"]
                 self._cached_outputs = results["outputs"]
                 self._cached_series = query_json["series"]
                 self._metadata_polls_since_refresh = 0
-            elif self._cached_inputs is None:
-                return False
 
         inputs = self._cached_inputs
         outputs = self._cached_outputs
         series = self._cached_series
+        assert inputs is not None and outputs is not None and series is not None
 
-        # Check and remove a sensor if it exists in memory but not from the query
-        series_names = {entry["name"] for entry in series}
-        keys_to_be_removed = [
+        self._removeStaleSensors(sensors, {"series": series})
+
+        for i in range(min(len(inputs), len(series))):
+            input_entry = inputs[i]
+            channel_nbr = input_entry["channel"]
+            LOGGER.debug("In: Channel: %s - Name: %s", channel_nbr, series[i]["name"])
+            self._createOrUpdateSensorSet(
+                sensors,
+                f"input_{channel_nbr}",
+                channel_nbr,
+                series[i]["name"],
+                "Input",
+                series[i]["unit"],
+            )
+
+        for output_entry in outputs:
+            channel_name = str(output_entry["name"])
+            LOGGER.debug("Out: Name: %s", channel_name)
+            self._createOrUpdateSensorSet(
+                sensors,
+                f"output_{channel_name}",
+                "N/A",
+                channel_name,
+                "Output",
+                output_entry["units"],
+            )
+
+        # Bucket entities by query type based on unit
+        current_query_entities: list[str] = []
+        integrated_total_query_entities: list[str] = []
+        integrated_query_entities: list[str] = []
+        lifetime_query_entities: list[str] = []
+        for entity, sensor in sensors.items():
+            if sensor.getUnit() == "VARh" and self._integrateReactiveSensors:
+                lifetime_query_entities.append(entity)
+            elif sensor.getUnit() != "WattHours":
+                current_query_entities.append(entity)
+            elif sensor.getLifetime():
+                lifetime_query_entities.append(entity)
+            elif sensor.getFromStart():
+                integrated_total_query_entities.append(entity)
+            else:
+                integrated_query_entities.append(entity)
+
+        # Current (right-now) measurements
+        current_query_names = [
+            f"{sensors[entity].getSourceName()}.{sensors[entity].getUnit().lower()}"
+            for entity in current_query_entities
+        ]
+        if current_query_names:
+            LOGGER.debug("Sen: %s", current_query_names)
+            response = await self._getQuerySelectSeriesCurrent(
+                current_query_names, timespan
+            )
+            values = response.json()
+            LOGGER.debug("Val: %s", values)
+            self._setValuesFromRows(
+                sensors, current_query_entities, values, value_offset=0
+            )
+
+        # Integrated measurements since the beginning of the period
+        integrated_total_query_names = [
+            sensors[entity].getSourceName()
+            for entity in integrated_total_query_entities
+        ]
+        LOGGER.debug("Sen: %s", integrated_total_query_names)
+        integrate_response = await self._getQuerySelectSeriesIntegrate(
+            integrated_total_query_names, self._integratedInterval
+        )
+        if integrate_response is not None:
+            values = integrate_response.json()
+            LOGGER.debug("Val: %s", values)
+            # Skips empty results ([] at midnight) and null entries, keeping
+            # previous values until the next update returns valid data.
+            self._setValuesFromRows(
+                sensors,
+                integrated_total_query_entities,
+                values,
+                value_offset=1,
+                set_begin=True,
+            )
+
+        # Lifetime measurements since the start of the device datalog
+        if lifetime_query_entities:
+            if self._datalogStart is None:
+                self._datalogStart = await self._getDataLogStart()
+            begin = (
+                str(self._datalogStart)
+                if self._datalogStart >= _MIN_DATALOG_KEY
+                else _DATALOG_FALLBACK_BEGIN
+            )
+            # Energy sensors have the .wh query method baked into their
+            # source name since their unit ("WattHours") does not match a
+            # query method. For VARh sensors the unit doubles as the query
+            # method and is appended here.
+            lifetime_query_names = [
+                sensors[entity].getSourceName()
+                + (".varh" if sensors[entity].getUnit() == "VARh" else "")
+                for entity in lifetime_query_entities
+            ]
+            LOGGER.debug("Sen: %s", lifetime_query_names)
+            integrate_response = await self._getQuerySelectSeriesIntegrate(
+                lifetime_query_names, begin, precision=".d3"
+            )
+            if integrate_response is not None:
+                values = integrate_response.json()
+                LOGGER.debug("Val: %s", values)
+                self._setValuesFromRows(
+                    sensors,
+                    lifetime_query_entities,
+                    values,
+                    value_offset=1,
+                    set_begin=True,
+                )
+
+        # Integrated measurements since the previous query
+        integrated_query_names = [
+            sensors[entity].getSourceName() for entity in integrated_query_entities
+        ]
+        LOGGER.debug("Sen: %s", integrated_query_names)
+
+        # The iotawatt only knows how to deal with either local timezone or UTC.
+        # A local timezone different from the one set on the iotawatt would yield
+        # incorrect results, so we use UTC.
+        now = datetime.now(tz=UTC)
+
+        # The iotawatt only supports rounded seconds; round down to a 5s boundary.
+        diff = now.second % _ROUND_SECONDS
+        now -= timedelta(seconds=diff, microseconds=now.microsecond)
+
+        if lastUpdate is None:
+            lastUpdate = (
+                now - timedelta(seconds=timespan)
+                if self._lastUpdateTime is None
+                else self._lastUpdateTime
+            )
+        LOGGER.debug(
+            "Querying energy at %s for the past %ss",
+            now.isoformat(),
+            (now - lastUpdate).seconds,
+        )
+        if now == lastUpdate:
+            LOGGER.warning(
+                "Nothing to query, update() called too soon, must wait %ss", timespan
+            )
+            return
+        integrate_response = await self._getQuerySelectSeriesIntegrate(
+            integrated_query_names,
+            lastUpdate.isoformat().split("+")[0] + "Z",
+            now.isoformat().split("+")[0] + "Z",
+            precision=".d3",
+        )
+        if integrate_response is not None:
+            values = integrate_response.json()
+            LOGGER.debug("Val: %s", values)
+            self._setValuesFromRows(
+                sensors,
+                integrated_query_entities,
+                values,
+                value_offset=1,
+                set_begin=True,
+            )
+
+        self._lastUpdateTime = now
+
+    @staticmethod
+    def _setValuesFromRows(
+        sensors: dict[str, Sensor],
+        entities: list[str],
+        values: Any,
+        value_offset: int = 0,
+        set_begin: bool = False,
+    ) -> None:
+        """Apply latest non-null values from query rows without null overwrites.
+
+        Uses the newest row that has a non-null value for each sensor and skips
+        empty or short rows, so JSON null from an uncommitted datalog bucket does
+        not overwrite a last known good reading with None (HA 'unknown').
+        """
+        if not isinstance(values, list):
+            return
+        for idx, entity in enumerate(entities):
+            sensor = sensors.get(entity)
+            if sensor is None:
+                continue
+            col = idx + value_offset
+            for row in reversed(values):
+                if (
+                    isinstance(row, list)
+                    and len(row) > col
+                    and row[col] is not None
+                ):
+                    sensor.setValue(row[col])
+                    if set_begin and row[0] is not None:
+                        sensor.setBegin(row[0])
+                    break
+
+    @staticmethod
+    def _removeStaleSensors(sensors: dict[str, Sensor], query: dict[str, Any]) -> None:
+        """Drop sensors that no longer appear in the device series list."""
+        series_names = {entry["name"] for entry in query["series"]}
+        keys_to_remove = [
             entity
             for entity, sensor in sensors.items()
             if sensor.getBaseName() not in series_names
         ]
-        for entity in keys_to_be_removed:
-            LOGGER.debug("Removing stale entity: %s", entity)
-            sensors.pop(entity)
+        for key in keys_to_remove:
+            LOGGER.debug("Removing stale entity: %s", key)
+            sensors.pop(key)
 
-        for i in range(min(len(inputs), len(series))):
-            channel_nbr = inputs[i]["channel"]
-            LOGGER.debug("In: Channel: %s - Name: %s", channel_nbr, series[i]["name"])
+    async def _getDataLogStart(self) -> int:
+        """Return the UNIX time of the oldest datalog record.
 
-            channel_input_name = "input_" + str(channel_nbr)
-            channel_unit = series[i]["unit"]
-            self._createOrUpdateSensorSet(
-                sensors,
-                channel_input_name,
-                channel_nbr,
-                series[i]["name"],
-                "Input",
-                channel_unit,
-            )
+        Prefers the history log over the (shorter) current log. Returns 0
+        if the device does not report a usable datalog start; firmware
+        without datalogs support responds 200 with the key absent.
+        Transport errors propagate like for any other device request so
+        the caller can retry with an accurate datalog start.
+        """
+        url = f"http://{self._ip}/status?datalogs=yes"
+        response = await self._connection.get(url, self._username, self._password)
+        response.raise_for_status()
+        logs = {log.get("id"): log for log in response.json().get("datalogs", [])}
+        for log_id in ("History", "Current"):
+            if (log := logs.get(log_id)) and log.get("firstkey"):
+                return int(log["firstkey"])
+        return 0
 
-        for i in range(len(outputs)):
-            channel_name = str(outputs[i]["name"])
-            LOGGER.debug("Out: Name: %s", channel_name)
-
-            channel_output_name = "output_" + str(channel_name)
-            channel_unit = outputs[i]["units"]
-            self._createOrUpdateSensorSet(
-                sensors,
-                channel_output_name,
-                "N/A",
-                channel_name,
-                "Output",
-                channel_unit,
-            )
-
-        # Update all entities, query depending on Unit
-        current_query_entities = []
-        integrated_total_query_entities = []
-        for entity, sensor in sensors.items():
-            if sensor.getUnit() == "WattHours" and sensor.getFromStart():
-                integrated_total_query_entities.append(entity)
-            elif sensor.getUnit() != "WattHours":
-                current_query_entities.append(entity)
-
-        # Current (as in right now) measurements
-        current_query_names = []
-        for entity in current_query_entities:
-            current_query_names.append(
-                f"{sensors[entity].getSourceName()}.{sensors[entity].getUnit().lower()}"
-            )
-        LOGGER.debug("Sen: %s", current_query_names)
-        response = await self._getQuerySelectSeriesCurrent(
-            current_query_names, timespan
-        )
-        if response == None:
-            return False
-        values = json.loads(response.text)
-        LOGGER.debug("Val: %s", values)
-
-        # Index matches current_query_entities/current_query_names. Never overwrite
-        # a last known good value with None (IoTaWatt returns JSON null for groups
-        # without a committed datalog sample, which HA displays as 'unknown'), and
-        # tolerate empty or short response rows without raising IndexError.
-        if isinstance(values, list):
-            for idx in range(len(current_query_names)):
-                sensor = sensors[current_query_entities[idx]]
-                value = None
-                for row in reversed(values):
-                    if (
-                        isinstance(row, list)
-                        and len(row) > idx
-                        and row[idx] is not None
-                    ):
-                        value = row[idx]
-                        break
-                if value is not None:
-                    sensor.setValue(value)
-
-        # Integrated (as in integral) measurements since beginning of period
-        integrated_total_query_names = [
-            sensors[entity].getSourceName() for entity in integrated_total_query_entities
-        ]
-        if integrated_total_query_names:
-            LOGGER.debug("Sen: %s", integrated_total_query_names)
-            response = await self._getQuerySelectSeriesIntegrate(
-                integrated_total_query_names, self._integratedInterval
-            )
-            if response == None:
-                return False
-            values = json.loads(response.text)
-            LOGGER.debug("Val: %s", values)
-
-            # Row[0] is time.iso, series values start at index 1. Same None/bounds guard.
-            if isinstance(values, list):
-                for idx in range(len(integrated_total_query_names)):
-                    sensor = sensors[integrated_total_query_entities[idx]]
-                    for row in reversed(values):
-                        if (
-                            isinstance(row, list)
-                            and len(row) > idx + 1
-                            and row[idx + 1] is not None
-                        ):
-                            sensor.setValue(row[idx + 1])
-                            if row[0] is not None:
-                                sensor.setBegin(row[0])
-                            break
-
-        # Interval-based (.wh since last update) sensors are no longer created, so
-        # the extra interval-integrate HTTP query is skipped. Keep _lastUpdateTime
-        # rounded to 5s for callers of getLastUpdateTime().
-        now = datetime.now(tz=timezone.utc)
-        diff = now.second % 5
-        now -= timedelta(seconds=diff, microseconds=now.microsecond)
-        self._lastUpdateTime = now
-
-        return True
-
-    async def _getQueryShowSeries(self):
-        url = "http://{}/query?show=series".format(self._ip)
+    async def _getQueryShowSeries(self) -> httpx.Response:
+        """Fetch the available series from the device."""
+        url = f"http://{self._ip}/query?show=series"
         LOGGER.debug("URL: %s", url)
         response = await self._connection.get(url, self._username, self._password)
-        if response is not None:
-            response.raise_for_status()
+        response.raise_for_status()
         return response
 
-    async def _getQuerySelectSeriesCurrent(self, sensor_names, timespan):
-        """Get current values using Query API.
+    async def _getQuerySelectSeriesCurrent(
+        self, sensor_names: list[str], timespan: int
+    ) -> httpx.Response:
+        """Get current values using the Query API.
 
-        @param: sensor_names List of sensors
-        @param: timespan Interval in seconds. Returns an average over the provided period
+        :param sensor_names: List of sensor source names.
+        :param timespan: Interval in seconds; result is averaged over the period.
         """
-        url = "http://{}/query".format(self._ip)
         strSeries = ",".join(sensor_names)
-        url = url + f"?select=[{strSeries}]&begin=s-{timespan}s&end=s&group={timespan}s"
+        url = (
+            f"http://{self._ip}/query"
+            f"?select=[{strSeries}]&begin=s-{timespan}s&end=s&group={timespan}s"
+        )
         LOGGER.debug("Querying with URL %s", url)
         response = await self._connection.get(url, self._username, self._password)
-        if response is not None:
-            response.raise_for_status()
+        response.raise_for_status()
         return response
 
     async def _getQuerySelectSeriesIntegrate(
-        self, sensor_names, start, end="s", group="all", precision=""
-    ):
-        """Get integrated (summed) values using Query API if group is set to "all"
-        or discrete values otherwise; note that the iotawatt is unable to provide more than 100kB
-        of data
+        self,
+        sensor_names: list[str],
+        start: str,
+        end: str = "s",
+        group: str = "all",
+        precision: str = "",
+    ) -> httpx.Response | None:
+        """Get integrated (summed) values using the Query API.
 
-        @param: sensor_names List of sensors
-        @param: start Start time. ISO dates are supported. the following characters can be used as well:
-        - y - Jan 1, of the current year
-        - M - The first day of the current month
-        - w - The first day of the current week (weeks start on Sunday)
-        - d - The current day
-        See also:https://docs.iotawatt.com/en/02_06_03/query.html#relative-time
+        When ``group`` is ``"all"`` returns a sum; otherwise returns discrete
+        values. Note that the iotawatt cannot return more than 100kB of data.
+
+        :param sensor_names: List of sensor source names.
+        :param start: Start time. ISO dates supported, plus relative codes:
+
+            - ``y``: Jan 1 of the current year
+            - ``M``: first day of the current month
+            - ``w``: first day of the current week (weeks start on Sunday)
+            - ``d``: the current day
+
+            See https://docs.iotawatt.com/en/02_06_03/query.html#relative-time
+        :param end: End time, same format as ``start``.
+        :param group: Grouping interval (``"all"`` for a single sum).
+        :param precision: Optional precision suffix (e.g. ``".d3"``).
         """
         if not sensor_names:
             return None
-        url = "http://{}/query".format(self._ip)
         strSeries = f"{precision},".join(sensor_names) + precision
         url = (
-            url
-            + f"?select=[time.iso,{strSeries}]&begin={start}&end={end}&group={group}"
+            f"http://{self._ip}/query"
+            f"?select=[time.iso,{strSeries}]&begin={start}&end={end}&group={group}"
         )
         LOGGER.debug("Querying with URL %s", url)
         response = await self._connection.get(url, self._username, self._password)
-        if response is not None:
-            response.raise_for_status()
+        response.raise_for_status()
         return response

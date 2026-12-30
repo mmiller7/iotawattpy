@@ -1,10 +1,11 @@
 """IoTaWatt DataUpdateCoordinator."""
-from __future__ import annotations
 
 from datetime import datetime, timedelta
 import logging
+from typing import override
 
 from .iotawattpy.iotawatt import Iotawatt
+from .iotawattpy.sensor import Sensor
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST, CONF_PASSWORD, CONF_USERNAME
@@ -17,24 +18,27 @@ from .const import CONNECTION_ERRORS
 
 _LOGGER = logging.getLogger(__name__)
 
-# Desired refresh rate (min 5 sec)
+# Poll at IoTaWatt's 5s data log interval (min 5 sec)
 REFRESH_RATE = 5
 
 # Matches iotwatt data log interval
 REQUEST_REFRESH_DEFAULT_COOLDOWN = 5
 
+type IotawattConfigEntry = ConfigEntry[IotawattUpdater]
 
-class IotawattUpdater(DataUpdateCoordinator):
+
+class IotawattUpdater(DataUpdateCoordinator[dict[str, dict[str, Sensor]]]):
     """Class to manage fetching update data from the IoTaWatt Energy Device."""
 
     api: Iotawatt | None = None
+    config_entry: IotawattConfigEntry
 
-    def __init__(self, hass: HomeAssistant, entry: ConfigEntry) -> None:
+    def __init__(self, hass: HomeAssistant, entry: IotawattConfigEntry) -> None:
         """Initialize IotaWattUpdater object."""
-        self.entry = entry
         super().__init__(
             hass=hass,
             logger=_LOGGER,
+            config_entry=entry,
             name=entry.title,
             update_interval=timedelta(seconds=REFRESH_RATE),
             request_refresh_debouncer=Debouncer(
@@ -55,16 +59,18 @@ class IotawattUpdater(DataUpdateCoordinator):
         if self._last_run is None or last_run > self._last_run:
             self._last_run = last_run
 
-    async def _async_update_data(self):
+    @override
+    async def _async_update_data(self) -> dict[str, dict[str, Sensor]]:
         """Fetch sensors from IoTaWatt device."""
         if self.api is None:
             api = Iotawatt(
-                self.entry.title,
-                self.entry.data[CONF_HOST],
+                self.config_entry.title,
+                self.config_entry.data[CONF_HOST],
                 httpx_client.get_async_client(self.hass),
-                self.entry.data.get(CONF_USERNAME),
-                self.entry.data.get(CONF_PASSWORD),
+                self.config_entry.data.get(CONF_USERNAME),
+                self.config_entry.data.get(CONF_PASSWORD),
                 integratedInterval="d",
+                includeNonTotalSensors=False,
             )
             try:
                 is_authenticated = await api.connect()
@@ -77,14 +83,8 @@ class IotawattUpdater(DataUpdateCoordinator):
             self.api = api
 
         try:
-            updated = await self.api.update(
-                lastUpdate=self._last_run, timespan=REFRESH_RATE
-            )
+            await self.api.update(timespan=REFRESH_RATE, lastUpdate=self._last_run)
         except CONNECTION_ERRORS as err:
             raise UpdateFailed("Connection failed") from err
-
-        if updated is False:
-            raise UpdateFailed("IoTaWatt sensor update failed")
-
         self._last_run = None
         return self.api.getSensors()

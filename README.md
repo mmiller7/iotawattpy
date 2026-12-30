@@ -1,29 +1,25 @@
-![Python package](https://github.com/gtdiehl/iotawattpy/workflows/Python%20package/badge.svg)
+# iotawattpy / ha-iotawattpy — mmiller7 custom fork
 
-# iotawattpy
- Python interface for the IoTaWatt device
+Python client library for IoTaWatt electricity monitors, plus a self-contained Home Assistant custom component.
 
-## Home Assistant custom component (self-contained)
+## Branches in this repo
 
-A ready-to-copy Home Assistant custom component is included at `custom_components/iotawatt/`.
-It bundles this `iotawattpy` library inside itself (`custom_components/iotawatt/iotawattpy/`),
-includes `version` in `manifest.json` and `translations/`, and uses `"requirements": []` so Home
-Assistant never pip-installs PyPI `iotawattpy` at startup. Everything lives in HA's `/config`
-directory and survives HA core updates.
+- **`main`** — `iotawattpy` `0.1.2` library line and the `custom_components/iotawatt` currently deployed on live HA.
+- **`ha-iotawattpy-0.3.0-custom`** — pure library branch based on upstream `home-assistant-libs/iotawattpy` `v0.3.0` (`ha-iotawattpy` `0.3.0.post1`, imported as `iotawattpy`), adding metadata HTTP caching and `None`-hold value updates. Suitable for `pip install git+...` on the core-embedded integration.
+- **`ha2026.12.4`** (this branch) — carries both forward onto upstream HA `2026.12.4` and `ha-iotawattpy` `0.3.0.post1`:
+  - root `iotawattpy/` library (`pyproject.toml` `hatchling` package `ha-iotawattpy` `0.3.0.post1`, wheel package `iotawattpy`), and
+  - `custom_components/iotawatt/` self-contained custom component (bundled library inside, `requirements: []`, output `unique_id` preserved, 5s polling).
 
-To install on a new or existing Home Assistant OS system:
+## Install as Home Assistant custom component (recommended on HAOS)
 
-1. Copy the `custom_components/iotawatt` folder from this repo into HA's `/config/custom_components/iotawatt` (so `/config/custom_components/iotawatt/iotawattpy/` exists with the library `.py` files inside it).
-2. Restart Home Assistant (Settings -> System -> Restart, or `ha core restart`).
-3. Add the integration via Settings -> Devices & Services if it is not already configured.
+Copy `custom_components/iotawatt` from this branch into HA's `/config/custom_components/iotawatt` and restart Home Assistant. No `pip install` is needed and HA updates will not wipe it.
 
-Notes:
-- Existing `unique_id`s are unchanged (`<mac>-input-<channel>-<unit>` for inputs, `<mac>-output-<sourceName>` for outputs), so upgrades keep existing entities and history.
-- Non-total interval energy (`wh_last`) sensors are not created (they collided on `unique_id` and HA rejected them). Today's Wh (`*_wh`) sensors are kept.
-- When modifying library files in `iotawattpy/`, sync them into `custom_components/iotawatt/iotawattpy/` (keep byte-identical). Run `python tests/test_custom_component_layout.py` to verify they match.
-
-## Python library use
+## Install as Python library
 
 ```bash
 pip install .
 ```
+
+Installs distribution `ha-iotawattpy` version `0.3.0.post1` (import package `iotawattpy`). Requires Python >= 3.13.
+
+See `custom_components/iotawatt_readme.md` for full provenance, patch list, and rebuild/sync instructions.

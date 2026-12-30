@@ -1,135 +1,125 @@
-# IoTaWatt custom component for Home Assistant
+# IoTaWatt custom component for Home Assistant (HA 2026.12.4 base)
 
-`iotawatt/` in this directory is a self-contained Home Assistant **custom component**.
+`iotawatt/` in this directory is a self-contained Home Assistant **custom component** built on
+official Home Assistant **`2026.12.4`** `iotawatt` integration code plus `mmiller7`'s IoTaWatt
+patches, with a patched **`ha-iotawattpy` (`0.3.0.post1`)** library bundled inside it.
+
 Copy the `iotawatt` folder itself into HA's `/config/custom_components/` directory (so it becomes
 `/config/custom_components/iotawatt/`) and restart Home Assistant. Do not copy anything into
-Python `site-packages` and do not `pip install` anything: the client library is bundled inside
-`iotawatt/iotawattpy/` and loaded via relative imports.
+`site-packages` and do not `pip install` anything: the library is bundled inside
+`iotawatt/iotawattpy/` and loaded via relative `.iotawattpy` imports, and `manifest.json` has
+`"requirements": []` so Home Assistant never pip-installs a library over it.
 
-This file is named `custom_components/iotawatt_readme.md` (next to `iotawatt/`, not inside
-`iotawatt/`) so it pairs by name with the `iotawatt` folder and is not copied into HA's
-integration directory during deployment.
+This file sits at `custom_components/iotawatt_readme.md` (next to `iotawatt/`, not inside it)
+so it pairs by name with the `iotawatt` folder and is not copied into HA's integration directory.
 
-## Provenance — exact forks and commits this came from
+## Branch note
 
-- **Integration code** originally forked from Home Assistant core `iotawatt` (codeowners
-  `@gtdiehl`, `@jyavenard`) in **`mmiller7/home-assistant-core`**, branch `dev`:
-  - Base commit: `b589d60f58921ee6e7cb5feb420c052b7c4951ee` (May 2023), including:
-    - `76001d61` — restore Output `unique_id` as `<mac>-output-<getSourceName()>`
-      (inputs are `<mac>-input-<channel>-<unit>`; both formats are preserved unchanged).
-    - `c4647730` — configurable `REFRESH_RATE` (`REFRESH_RATE = 5` in `coordinator.py`).
-  - Custom-component packaging conventions (present in live `/config/custom_components/iotawatt`
-    and required for `custom_components`): `"version"` field in `manifest.json` (`"0.0.1"`),
-    `translations/` JSON files alongside `strings.json`, and relative `.iotawattpy` imports
-    (`config_flow.py`, `coordinator.py`, `sensor.py`).
-- **Bundled client library** in `iotawatt/iotawattpy/` comes from **`mmiller7/iotawattpy`**
-  (fork of **`gtdiehl/iotawattpy`** / PyPI `iotawattpy`), branch `main`:
-  - Upstream base of fork: `a8f6be02d0014bcb2bdf9ca505653a614f39486c`
-    (already includes `mmiller7`'s earlier PR #8 changes later merged upstream as `44de756`).
-  - Patched library state included in `iotawatt/iotawattpy/` and in this repo's root `iotawattpy/`:
-    commit **`b13132a381b79e5d9d3d0a0f89d2a7a6a562d5a9`** on `mmiller7/iotawattpy` (`setup.py` version `0.1.2`).
+- **`main`** (commit `d9ade55`): the `iotawattpy` `0.1.2` library line and the custom component
+  currently running on live HA — stable and verified.
+- **`ha2026.12.4`** (this branch): carries BOTH the library and custom component forward onto
+  upstream `ha-iotawattpy` `v0.3.0` and Home Assistant `2026.12.4` while keeping `mmiller7`'s
+  custom polling, `unique_id`, and `unknown`-flapping fixes.
 
-### Key differences vs stock upstream HA `iotawatt` today
+## Provenance — exact upstreams and commits
 
-- Output `unique_id`s are kept (`<mac>-output-<sourceName>`); upstream HA removed output `unique_id`s.
-- Library is bundled (`custom_components/iotawatt/iotawattpy/`), with `manifest.json`
-  `"requirements": []` — HA never pip-installs PyPI `iotawattpy==0.1.0` at startup and container
-  site-packages resets on HA updates cannot wipe the library.
-- Library behavior changes (in root `iotawattpy/iotawatt.py`, commit `b13132a`):
-  - Poll interval `REFRESH_RATE = 5` (`coordinator.py`) with `integratedInterval="d"` for `*_wh`
-    (Wh-today totals). Non-total interval energy (`*_energy` / `wh_last`) sensors are **not**
-    created because they collided on `unique_id` with `_total_energy` and HA rejected 19 of them.
-  - Metadata HTTP calls (`/status?inputs=yes&outputs=yes`, `/query?show=series`) are cached between
-    polls (refreshed every `METADATA_REFRESH_POLLS = 60` polls / ~5 min and on startup, with fallback
-    to cached metadata on transient failure). Steady-state polling drops from **5 HTTP GETs → 2**
-    per cycle (interval-Wh integrate query removed as well).
-  - Values never overwrite a last-known-good reading with JSON `null`, and tolerate empty/short
-    result rows (prevents the simultaneous ~27-sensor `unknown` bursts when IoTaWatt returns `null`
-    for an uncommitted 5s bucket). Real HTTP/JSON errors raise (`raise_for_status()` on all
-    status/query helpers) and become `UpdateFailed` -> `unavailable` via `coordinator.py`.
+- **Integration code**: official `home-assistant/core` tag **`2026.12.4`**,
+  path `homeassistant/components/iotawatt/`, plus custom deltas (see below).
+  Official `translations/` JSON files (41 languages) are taken from the official PyPI
+  `homeassistant==2026.12.4` wheel (git tags do not store `translations/` in `homeassistant/components`).
+- **Library code**: upstream **`home-assistant-libs/iotawattpy`** tag **`v0.3.0`**
+  (commit `d3f372cd03657288fff63923cb6618410c9a8937`, PyPI package `ha-iotawattpy`, imported as
+  `iotawattpy`) plus `mmiller7` patches in this repo (branch `ha-iotawattpy-0.3.0-custom`, version
+  `0.3.0.post1` in `pyproject.toml`), bundled into `iotawatt/iotawattpy/` and also present at repo root.
+  Historical fork lineage: originally forked from `mmiller7/iotawattpy` (`gtdiehl/iotawattpy` fork).
 
-## What this folder contains
+## What is different from stock HA `2026.12.4` `iotawatt` + `ha-iotawattpy==0.3.0`
+
+Stock `2026.12.4` already includes `includeNonTotalSensors=False` in `coordinator.py` (so `wh_last`
+sensors are not created), `try/except CONNECTION_ERRORS` around `api.update()`, `raise_for_status()`
+in the library, and `native_value` `None` guard. Our deltas on top are:
+
+1. **Output `unique_id` and device attachment restored (`sensor.py`)**:
+   - Outputs get `unique_id` = `f"{data.hub_mac_address}-output-{data.getSourceName()}"` (inputs keep
+     `<mac>-input-<channel>-<unit>` — same as live custom component, so all 46 existing `unique_id`s
+     are unchanged).
+   - `_attr_device_info` is set for **all** sensors (not just Inputs) so outputs stay attached to the
+     IoTaWatt device in the device registry.
+2. **5s polling at IoTaWatt's log rate (`coordinator.py`)**:
+   - `REFRESH_RATE = 5` sets `update_interval = timedelta(seconds=REFRESH_RATE)` instead of stock 30s.
+   - Passes `timespan=REFRESH_RATE` (`5`) to `api.update(...)` so current values query the
+     `begin=s-5s&end=s&group=5s` window instead of stock's default 30s window.
+3. **Bundled library patches (`iotawattpy/iotawatt.py`)**:
+   - Caches `/status?inputs=yes&outputs=yes` and `/query?show=series` metadata between polls
+     (`METADATA_REFRESH_POLLS = 60` ≈ 5 min, refreshed at startup and every 60 polls, falling back
+     to cached metadata on transient metadata refresh failures when warm). With
+     `includeNonTotalSensors=False` this cuts steady-state polling from **4 HTTP GETs → 2 HTTP GETs**
+     per cycle (upstream `ha-iotawattpy` still fetches both metadata endpoints every poll).
+   - `_setValuesFromRows()` applies the newest non-null value from query rows and skips `None`
+     elements, empty results (`[]`), and short rows — so IoTaWatt returning JSON `null` for an
+     uncommitted 5s bucket never overwrites good values with `None` (`unknown` flapping).
+4. **`CONNECTION_ERRORS` covers both `httpx` and `httpx2` (`const.py`)**:
+   - HA `2026.12.4` upstream lists `httpx2.HTTPError`, while `ha-iotawattpy` imports `httpx` and
+     uses `websession` objects that may raise either family — both are included.
+5. **Self-contained packaging**:
+   - `sensor.py`, `coordinator.py`, `config_flow.py` import `from .iotawattpy...`.
+   - `manifest.json` has `"version"` and `"requirements": []` and strict JSON (no trailing commas).
+
+## Directory contents
 
 ```text
 custom_components/
 ├── iotawatt_readme.md            # this file (not copied into HA)
 └── iotawatt/                     # copy THIS folder into HA /config/custom_components/
-    ├── __init__.py               # unchanged from b589d60f
-    ├── config_flow.py            # b589d60f + from .iotawattpy.iotawatt import Iotawatt
-    ├── const.py                  # unchanged from b589d60f (CONNECTION_ERRORS, DOMAIN, ...)
-    ├── coordinator.py            # b589d60f + .iotawattpy import, REFRESH_RATE = 5, UpdateFailed wrapper
-    ├── sensor.py                 # b589d60f + .iotawattpy.sensor import, unique_ids kept, None guard
-    ├── manifest.json             # version "0.0.1", requirements: [], domain "iotawatt"
-    ├── strings.json
-    ├── translations/             # 15 language JSON files (custom components load these at runtime)
-    └── iotawattpy/               # bundled library — byte-identical copy of repo root iotawattpy/*.py
+    ├── __init__.py               # upstream HA 2026.12.4 (runtime_data coordinator)
+    ├── config_flow.py            # upstream HA 2026.12.4 + .iotawattpy.iotawatt import
+    ├── const.py                  # CONNECTION_ERRORS covering httpx + httpx2
+    ├── coordinator.py            # upstream + REFRESH_RATE=5, timespan=5, .iotawattpy import
+    ├── sensor.py                 # upstream + Output unique_id + device_info on all, .iotawattpy
+    ├── manifest.json             # version "0.1.0", requirements: []
+    ├── strings.json              # upstream HA 2026.12.4
+    ├── translations/             # 41 language JSONs from official HA 2026.12.4 wheel
+    └── iotawattpy/               # patched ha-iotawattpy 0.3.0.post1 (byte-identical to root)
         ├── __init__.py
         ├── connection.py
-        ├── const.py
         ├── iotawatt.py
         └── sensor.py
 ```
 
-Reference scratch files that used to sit in the live custom component (`official_diff_files/`,
-`iotawattpy/ha_official_diff_files/`, `iotawattpy-main.zip`, `manifest.json.orig`) are **not**
-part of the deploy tree and are not needed by Home Assistant.
-
 ## How to deploy
 
-1. Copy `iotawatt/` from this `custom_components/` directory to HA's `/config/custom_components/iotawatt`
-   (e.g. over SMB or via Samba/File Editor add-on), replacing existing files.
+1. Copy `iotawatt/` into HA's `/config/custom_components/iotawatt` (merge/replace files).
 2. Restart Home Assistant (`ha core restart` or Settings -> System -> Restart).
+3. Verify: all 46 `sensor.iw_*` entities keep their `unique_id` and `entity_id`, `unknown` bursts
+   do not recur, and poll spacing stays near 5s.
 
-## How to recreate / update it
+## How to recreate / update
 
-### Routine sync after editing library code (in this repo)
+### Routine library sync (after editing root `iotawattpy/`)
 
-Master library code lives in **repo-root `iotawattpy/`**. The bundled copy at
-`custom_components/iotawatt/iotawattpy/` must always be byte-identical to it.
-
-From the `mmiller7/iotawattpy` repo root (bash / Git Bash):
+From repo root (bash / Git Bash):
 
 ```bash
-for f in __init__.py const.py connection.py iotawatt.py sensor.py; do
+for f in __init__.py connection.py iotawatt.py sensor.py; do
     cp "iotawattpy/$f" "custom_components/iotawatt/iotawattpy/$f"
 done
 python tests/test_custom_component_layout.py
 ```
 
-### Integration-only edits
+### Rebuilding from clean upstream sources
 
-Edit integration files directly inside `custom_components/iotawatt/` (`sensor.py`, `coordinator.py`,
-`config_flow.py`, `manifest.json`, etc.). Rules to preserve:
-
-- Keep `manifest.json` valid strict JSON (no trailing commas), keep `"version"`, and keep
-  `"requirements": []` (so HA never installs a different `iotawattpy` over the bundled one).
-- Keep all integration imports of the library relative (`.iotawattpy...`) — never bare
-  `from iotawattpy...` (that would load site-packages `iotawattpy` instead of the bundled copy).
-- Do not change `unique_id` strings in `sensor.py` (`<mac>-input-<channel>-<unit>` and
-  `<mac>-output-<sourceName>`) unless intentionally migrating entities.
-
-Run verification from repo root:
+1. Extract `homeassistant/components/iotawatt/` from official `home-assistant/core` tag `2026.12.4`
+   (and `translations/*.json` from the PyPI `homeassistant==2026.12.4` wheel) into `custom_components/iotawatt/`.
+2. Apply the integration deltas listed above (`.iotawattpy` imports, `const.py` dual `httpx`/`httpx2`
+   errors, `coordinator.py` `REFRESH_RATE = 5` + `timespan=REFRESH_RATE`, `sensor.py` Output `unique_id`
+   + `device_info` outside `if`, `manifest.json` `"version"` + `"requirements": []`).
+3. Take library `iotawattpy/` and `pyproject.toml` from branch `ha-iotawattpy-0.3.0-custom`
+   (upstream `v0.3.0` + metadata caching + `_setValuesFromRows`), copy its `.py` files to root
+   `iotawattpy/` and bundled `custom_components/iotawatt/iotawattpy/`.
+4. Run verification from repo root:
 
 ```bash
-python tests/test_custom_component_layout.py   # stdlib only: sync, JSON, imports, unique_ids
-python tests/test_iotawatt_refresh.py          # library polling/None/null/id tests (needs httpx)
+python tests/test_custom_component_layout.py   # stdlib-only layout/sync checks
+python tests/test_iotawatt_refresh.py          # stdlib-only custom library behavior tests
+pytest tests/                                  # full suite incl. upstream tests (needs pytest, respx, httpx)
 ```
-
-### Rebuilding this folder from upstream fork sources (clean rebuild)
-
-If starting fresh rather than syncing an existing checkout:
-
-1. Copy integration sources from **`mmiller7/home-assistant-core`** (`dev` @ `b589d60f`),
-   path `homeassistant/components/iotawatt/`: `__init__.py`, `config_flow.py`, `const.py`,
-   `coordinator.py`, `sensor.py`, `manifest.json`, `strings.json` into `custom_components/iotawatt/`.
-   Add `translations/` (from HA's `iotawatt` `translations/` JSON files) for custom component UI strings.
-2. Apply the custom component deltas:
-   - `config_flow.py`, `coordinator.py`: `from .iotawattpy.iotawatt import Iotawatt`.
-   - `sensor.py`: `from .iotawattpy.sensor import Sensor` (plus `native_value` `None` guard).
-   - `coordinator.py`: `REFRESH_RATE = 5` and wrap `await self.api.update(...)` in
-     `try/except CONNECTION_ERRORS` -> `raise UpdateFailed("Connection failed") from err`,
-     plus `if updated is False: raise UpdateFailed(...)`.
-   - `manifest.json`: add `"version": "0.0.1"` and set `"requirements": []`.
-3. Copy the 5 library `.py` files from this repo's root `iotawattpy/` into
-   `custom_components/iotawatt/iotawattpy/`.
-4. Run the two test scripts above to verify the layout.
