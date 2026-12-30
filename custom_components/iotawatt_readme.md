@@ -13,13 +13,13 @@ Copy the `iotawatt` folder itself into HA's `/config/custom_components/` directo
 This file sits at `custom_components/iotawatt_readme.md` (next to `iotawatt/`, not inside it)
 so it pairs by name with the `iotawatt` folder and is not copied into HA's integration directory.
 
-## Branch note
+## Version note (merged on `main`)
 
-- **`main`** (commit `d9ade55`): the `iotawattpy` `0.1.2` library line and the custom component
-  currently running on live HA — stable and verified.
-- **`ha2026.12.4`** (this branch): carries BOTH the library and custom component forward onto
-  upstream `ha-iotawattpy` `v0.3.0` and Home Assistant `2026.12.4` while keeping `mmiller7`'s
-  custom polling, `unique_id`, and `unknown`-flapping fixes.
+- **`main`** is the consolidated line carrying BOTH the library and custom component on
+  upstream `ha-iotawattpy` `0.3.0.post1` and Home Assistant `2026.12.4` while keeping `mmiller7`'s
+  custom polling, `unique_id`, and `unknown`-flapping fixes. No feature branches are needed.
+- The previous `0.1.2`-based custom component that was running live before this merge is
+  preserved at commit **`d9ade55675facd8d5674f155fffe9a26b8d563c2`** (`d9ade55`).
 
 ## Provenance — exact upstreams and commits
 
@@ -29,7 +29,7 @@ so it pairs by name with the `iotawatt` folder and is not copied into HA's integ
   `homeassistant==2026.12.4` wheel (git tags do not store `translations/` in `homeassistant/components`).
 - **Library code**: upstream **`home-assistant-libs/iotawattpy`** tag **`v0.3.0`**
   (commit `d3f372cd03657288fff63923cb6618410c9a8937`, PyPI package `ha-iotawattpy`, imported as
-  `iotawattpy`) plus `mmiller7` patches in this repo (branch `ha-iotawattpy-0.3.0-custom`, version
+  `iotawattpy`) plus `mmiller7` patches in this repo (`main`, version
   `0.3.0.post1` in `pyproject.toml`), bundled into `iotawatt/iotawattpy/` and also present at repo root.
   Historical fork lineage: originally forked from `mmiller7/iotawattpy` (`gtdiehl/iotawattpy` fork).
 
@@ -113,7 +113,7 @@ python tests/test_custom_component_layout.py
 2. Apply the integration deltas listed above (`.iotawattpy` imports, `const.py` dual `httpx`/`httpx2`
    errors, `coordinator.py` `REFRESH_RATE = 5` + `timespan=REFRESH_RATE`, `sensor.py` Output `unique_id`
    + `device_info` outside `if`, `manifest.json` `"version"` + `"requirements": []`).
-3. Take library `iotawattpy/` and `pyproject.toml` from branch `ha-iotawattpy-0.3.0-custom`
+3. Take library `iotawattpy/` and `pyproject.toml` from `main`
    (upstream `v0.3.0` + metadata caching + `_setValuesFromRows`), copy its `.py` files to root
    `iotawattpy/` and bundled `custom_components/iotawatt/iotawattpy/`.
 4. Run verification from repo root:
