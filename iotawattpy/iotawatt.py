@@ -15,6 +15,9 @@ LOGGER = logging.getLogger(__name__)
 
 _HTTP_UNAUTHORIZED = 401
 _ROUND_SECONDS = 5
+# Re-fetch input/output/series metadata every N polls (~5 min at a 5s interval)
+# and once at startup. Value queries use cached metadata between refreshes.
+METADATA_REFRESH_POLLS = 60
 # The device only parses UNIX times of exactly 10 digits (i.e. after
 # 2001-09-09). Earlier keys fall back to a date the device clamps to the
 # oldest datalog record.
@@ -69,6 +72,10 @@ class Iotawatt:
         self._integrateReactiveSensors = integrateReactiveSensors
         self._lastUpdateTime: datetime | None = None
         self._datalogStart: int | None = None
+        self._cached_inputs: list[dict[str, Any]] | None = None
+        self._cached_outputs: list[dict[str, Any]] | None = None
+        self._cached_series: list[dict[str, Any]] | None = None
+        self._metadata_polls_since_refresh: int = 0
 
         self._sensors: dict[str, dict[str, Sensor]] = {"sensors": {}}
 
@@ -216,30 +223,49 @@ class Iotawatt:
         """Fetch the latest sensor values and update local state."""
         sensors = self._sensors["sensors"]
 
-        response = await self._getInputsandOutputs()
-        results: dict[str, Any] = response.json()
-        LOGGER.debug("IOResults: %s", results)
-        inputs = results["inputs"]
-        outputs = results["outputs"]
+        self._metadata_polls_since_refresh += 1
+        needs_metadata = (
+            self._cached_inputs is None
+            or self._metadata_polls_since_refresh >= METADATA_REFRESH_POLLS
+        )
+        if needs_metadata:
+            try:
+                response = await self._getInputsandOutputs()
+                results: dict[str, Any] = response.json()
+                query_response = await self._getQueryShowSeries()
+                query_json: dict[str, Any] = query_response.json()
+            except Exception:
+                # Warm-cache metadata refresh failures fall back to cached metadata;
+                # only propagate on cold start when no metadata is cached yet.
+                if self._cached_inputs is None:
+                    raise
+                LOGGER.debug("Metadata refresh failed; using cached metadata", exc_info=True)
+            else:
+                LOGGER.debug("IOResults: %s", results)
+                LOGGER.debug("Query: %s", query_json)
+                self._cached_inputs = results["inputs"]
+                self._cached_outputs = results["outputs"]
+                self._cached_series = query_json["series"]
+                self._metadata_polls_since_refresh = 0
 
-        query_response = await self._getQueryShowSeries()
-        query: dict[str, Any] = query_response.json()
-        LOGGER.debug("Query: %s", query)
+        inputs = self._cached_inputs
+        outputs = self._cached_outputs
+        series = self._cached_series
+        assert inputs is not None and outputs is not None and series is not None
 
-        self._removeStaleSensors(sensors, query)
+        self._removeStaleSensors(sensors, {"series": series})
 
-        for i, input_entry in enumerate(inputs):
+        for i in range(min(len(inputs), len(series))):
+            input_entry = inputs[i]
             channel_nbr = input_entry["channel"]
-            LOGGER.debug(
-                "In: Channel: %s - Name: %s", channel_nbr, query["series"][i]["name"]
-            )
+            LOGGER.debug("In: Channel: %s - Name: %s", channel_nbr, series[i]["name"])
             self._createOrUpdateSensorSet(
                 sensors,
                 f"input_{channel_nbr}",
                 channel_nbr,
-                query["series"][i]["name"],
+                series[i]["name"],
                 "Input",
-                query["series"][i]["unit"],
+                series[i]["unit"],
             )
 
         for output_entry in outputs:
@@ -276,15 +302,16 @@ class Iotawatt:
             f"{sensors[entity].getSourceName()}.{sensors[entity].getUnit().lower()}"
             for entity in current_query_entities
         ]
-        LOGGER.debug("Sen: %s", current_query_names)
-        response = await self._getQuerySelectSeriesCurrent(
-            current_query_names, timespan
-        )
-        values = response.json()
-        LOGGER.debug("Val: %s", values)
-        if values:
-            for idx, entity in enumerate(current_query_entities):
-                sensors[entity].setValue(values[0][idx])
+        if current_query_names:
+            LOGGER.debug("Sen: %s", current_query_names)
+            response = await self._getQuerySelectSeriesCurrent(
+                current_query_names, timespan
+            )
+            values = response.json()
+            LOGGER.debug("Val: %s", values)
+            self._setValuesFromRows(
+                sensors, current_query_entities, values, value_offset=0
+            )
 
         # Integrated measurements since the beginning of the period
         integrated_total_query_names = [
@@ -298,13 +325,15 @@ class Iotawatt:
         if integrate_response is not None:
             values = integrate_response.json()
             LOGGER.debug("Val: %s", values)
-            # The result is empty when the queried interval is zero-length,
-            # e.g. right at the start of the integration period (midnight
-            # for "d"). Keep the previous values until the next update.
-            if values:
-                for idx, entity in enumerate(integrated_total_query_entities):
-                    sensors[entity].setValue(values[0][idx + 1])
-                    sensors[entity].setBegin(values[0][0])
+            # Skips empty results ([] at midnight) and null entries, keeping
+            # previous values until the next update returns valid data.
+            self._setValuesFromRows(
+                sensors,
+                integrated_total_query_entities,
+                values,
+                value_offset=1,
+                set_begin=True,
+            )
 
         # Lifetime measurements since the start of the device datalog
         if lifetime_query_entities:
@@ -331,10 +360,13 @@ class Iotawatt:
             if integrate_response is not None:
                 values = integrate_response.json()
                 LOGGER.debug("Val: %s", values)
-                if values:
-                    for idx, entity in enumerate(lifetime_query_entities):
-                        sensors[entity].setValue(values[0][idx + 1])
-                        sensors[entity].setBegin(values[0][0])
+                self._setValuesFromRows(
+                    sensors,
+                    lifetime_query_entities,
+                    values,
+                    value_offset=1,
+                    set_begin=True,
+                )
 
         # Integrated measurements since the previous query
         integrated_query_names = [
@@ -376,12 +408,47 @@ class Iotawatt:
         if integrate_response is not None:
             values = integrate_response.json()
             LOGGER.debug("Val: %s", values)
-            if values:
-                for idx, entity in enumerate(integrated_query_entities):
-                    sensors[entity].setValue(values[0][idx + 1])
-                    sensors[entity].setBegin(values[0][0])
+            self._setValuesFromRows(
+                sensors,
+                integrated_query_entities,
+                values,
+                value_offset=1,
+                set_begin=True,
+            )
 
         self._lastUpdateTime = now
+
+    @staticmethod
+    def _setValuesFromRows(
+        sensors: dict[str, Sensor],
+        entities: list[str],
+        values: Any,
+        value_offset: int = 0,
+        set_begin: bool = False,
+    ) -> None:
+        """Apply latest non-null values from query rows without null overwrites.
+
+        Uses the newest row that has a non-null value for each sensor and skips
+        empty or short rows, so JSON null from an uncommitted datalog bucket does
+        not overwrite a last known good reading with None (HA 'unknown').
+        """
+        if not isinstance(values, list):
+            return
+        for idx, entity in enumerate(entities):
+            sensor = sensors.get(entity)
+            if sensor is None:
+                continue
+            col = idx + value_offset
+            for row in reversed(values):
+                if (
+                    isinstance(row, list)
+                    and len(row) > col
+                    and row[col] is not None
+                ):
+                    sensor.setValue(row[col])
+                    if set_begin and row[0] is not None:
+                        sensor.setBegin(row[0])
+                    break
 
     @staticmethod
     def _removeStaleSensors(sensors: dict[str, Sensor], query: dict[str, Any]) -> None:
