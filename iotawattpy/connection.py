@@ -30,7 +30,7 @@ class Connection:
         password=None,
     ):
         if username is not None:
-            auth = httpx.DigestAuth(username, password)
+            auth = httpx.DigestAuth(username, password or "")
 
         LOGGER.debug("URL: %s", url)
         try:
@@ -41,6 +41,6 @@ class Connection:
             # if decode_json:
             #    return (await resp.json())
             return resp
-        except httpx.HTTPError as e:
-            LOGGER.debug(e.__doc__.strip())
-            raise e
+        except httpx.HTTPError:
+            LOGGER.debug("HTTP error while requesting %s", url, exc_info=True)
+            raise

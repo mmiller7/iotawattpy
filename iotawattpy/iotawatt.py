@@ -10,6 +10,10 @@ from .sensor import Sensor
 
 LOGGER = logging.getLogger(__name__)
 
+# Re-fetch input/output/series metadata every N polls (~5 min at a 5s poll interval)
+# and once at startup. Value queries use cached metadata between refreshes.
+METADATA_REFRESH_POLLS = 60
+
 
 class Iotawatt:
 
@@ -33,6 +37,11 @@ class Iotawatt:
         self._password = password
         self._integratedInterval = integratedInterval
         self._lastUpdateTime = None
+
+        self._cached_inputs = None
+        self._cached_outputs = None
+        self._cached_series = None
+        self._metadata_polls_since_refresh = 0
 
         self._sensors = {}
         self._sensors["sensors"] = {}
@@ -58,6 +67,7 @@ class Iotawatt:
                 LOGGER.debug("MAC: %s", self._macAddress)
             except KeyError:
                 raise
+            self._getMACFlag = True
             return True
         elif results.status_code == 401:
             return False
@@ -73,10 +83,9 @@ class Iotawatt:
 
     async def update(self, timespan=30, lastUpdate=None):
         if not self._getMACFlag:
-            if await self.connect() == None:
+            if not await self.connect():
                 return False
-            self._getMACFlag = True
-        await self._refreshSensors(timespan, lastUpdate)
+        return await self._refreshSensors(timespan, lastUpdate)
 
     """Retrieve the last update time"""
 
@@ -89,7 +98,10 @@ class Iotawatt:
 
     async def _getInputsandOutputs(self):
         url = "http://{}/status?inputs=yes&outputs=yes".format(self._ip)
-        return await self._connection.get(url, self._username, self._password)
+        response = await self._connection.get(url, self._username, self._password)
+        if response is not None:
+            response.raise_for_status()
+        return response
 
     def _createOrUpdateSensor(
         self,
@@ -128,7 +140,10 @@ class Iotawatt:
     ):
         self._createOrUpdateSensor(sensors, entity, channel_nbr, base_name, type, unit)
 
-        # Also add Energy sensors (the integral of Power) for all Power sensors
+        # Also add an Energy-today sensor (integral of Power since start of day)
+        # for all Power sensors. The former interval-based entity + "_energy"
+        # sensor is intentionally not created: it shared the same unique_id as
+        # _total_energy and HA rejects entities with duplicate unique_ids.
         if unit == "Watts":
             self._createOrUpdateSensor(
                 sensors,
@@ -140,71 +155,68 @@ class Iotawatt:
                 suffix=".wh",
                 fromStart=True,
             )
-            self._createOrUpdateSensor(
-                sensors,
-                entity + "_energy",
-                channel_nbr,
-                base_name,
-                type,
-                "WattHours",
-                suffix=".wh",
-            )
 
     async def _refreshSensors(self, timespan, lastUpdate):
         sensors = self._sensors["sensors"]
 
-        response = await self._getInputsandOutputs()
-        if response == None:
-            return False
-        results = response.text
-        results = json.loads(results)
-        LOGGER.debug("IOResults: %s", results)
-        inputs = results["inputs"]
-        outputs = results["outputs"]
+        self._metadata_polls_since_refresh += 1
+        needs_metadata = (
+            self._cached_inputs is None
+            or self._metadata_polls_since_refresh >= METADATA_REFRESH_POLLS
+        )
+        if needs_metadata:
+            try:
+                response = await self._getInputsandOutputs()
+                query = (
+                    await self._getQueryShowSeries()
+                    if response is not None
+                    else None
+                )
+            except httpx.HTTPError:
+                if self._cached_inputs is None:
+                    raise
+                LOGGER.debug("Metadata refresh HTTP error; using cached", exc_info=True)
+                response = query = None
 
-        query = await self._getQueryShowSeries()
-        if query == None:
-            return False
-        query = query.text
-        query = json.loads(query)
-        LOGGER.debug("Query: %s", query)
+            if response is not None and query is not None:
+                results = json.loads(response.text)
+                LOGGER.debug("IOResults: %s", results)
+                query_json = json.loads(query.text)
+                LOGGER.debug("Query: %s", query_json)
+
+                self._cached_inputs = results["inputs"]
+                self._cached_outputs = results["outputs"]
+                self._cached_series = query_json["series"]
+                self._metadata_polls_since_refresh = 0
+            elif self._cached_inputs is None:
+                return False
+
+        inputs = self._cached_inputs
+        outputs = self._cached_outputs
+        series = self._cached_series
 
         # Check and remove a sensor if it exists in memory but not from the query
-        keys_to_be_removed = []
-        LOGGER.debug("SensorKeys: %s", sensors.items())
-        for entity, sensor in sensors.items():
-            flag = False
-            for i in range(len(query["series"])):
-                queryName = query["series"][i]["name"]
-                LOGGER.debug("Compare: %s (base:%s) - %s", sensor.getName(), sensor.getBaseName(), queryName)
-                if sensor.getBaseName() == queryName:
-                    flag = True
-                    break
-                else:
-                    continue
-            if not flag:
-                LOGGER.debug("Not Found: %s - %s", queryName, sensor.getName())
-                LOGGER.debug("Adding to be removed: %s", entity)
-                keys_to_be_removed.append(entity)
+        series_names = {entry["name"] for entry in series}
+        keys_to_be_removed = [
+            entity
+            for entity, sensor in sensors.items()
+            if sensor.getBaseName() not in series_names
+        ]
+        for entity in keys_to_be_removed:
+            LOGGER.debug("Removing stale entity: %s", entity)
+            sensors.pop(entity)
 
-        if len(keys_to_be_removed) > 0:
-            for k in keys_to_be_removed:
-                sensors.pop(k)
-            LOGGER.debug("Check entity(s) removed: %s", sensors.items())
-
-        for i in range(len(inputs)):
+        for i in range(min(len(inputs), len(series))):
             channel_nbr = inputs[i]["channel"]
-            LOGGER.debug(
-                "In: Channel: %s - Name: %s", channel_nbr, query["series"][i]["name"]
-            )
+            LOGGER.debug("In: Channel: %s - Name: %s", channel_nbr, series[i]["name"])
 
             channel_input_name = "input_" + str(channel_nbr)
-            channel_unit = query["series"][i]["unit"]
+            channel_unit = series[i]["unit"]
             self._createOrUpdateSensorSet(
                 sensors,
                 channel_input_name,
                 channel_nbr,
-                query["series"][i]["name"],
+                series[i]["name"],
                 "Input",
                 channel_unit,
             )
@@ -227,13 +239,10 @@ class Iotawatt:
         # Update all entities, query depending on Unit
         current_query_entities = []
         integrated_total_query_entities = []
-        integrated_query_entities = []
         for entity, sensor in sensors.items():
             if sensor.getUnit() == "WattHours" and sensor.getFromStart():
                 integrated_total_query_entities.append(entity)
-            elif sensor.getUnit() == "WattHours":
-                integrated_query_entities.append(entity)
-            else:
+            elif sensor.getUnit() != "WattHours":
                 current_query_entities.append(entity)
 
         # Current (as in right now) measurements
@@ -251,83 +260,71 @@ class Iotawatt:
         values = json.loads(response.text)
         LOGGER.debug("Val: %s", values)
 
-        # We can assume the same index for current_query_entities/current_query_names
-        for idx in range(len(current_query_names)):
-            sensor = sensors[current_query_entities[idx]]
-            sensor.setValue(values[0][idx])
+        # Index matches current_query_entities/current_query_names. Never overwrite
+        # a last known good value with None (IoTaWatt returns JSON null for groups
+        # without a committed datalog sample, which HA displays as 'unknown'), and
+        # tolerate empty or short response rows without raising IndexError.
+        if isinstance(values, list):
+            for idx in range(len(current_query_names)):
+                sensor = sensors[current_query_entities[idx]]
+                value = None
+                for row in reversed(values):
+                    if (
+                        isinstance(row, list)
+                        and len(row) > idx
+                        and row[idx] is not None
+                    ):
+                        value = row[idx]
+                        break
+                if value is not None:
+                    sensor.setValue(value)
 
         # Integrated (as in integral) measurements since beginning of period
         integrated_total_query_names = [
             sensors[entity].getSourceName() for entity in integrated_total_query_entities
         ]
-        LOGGER.debug("Sen: %s", integrated_total_query_names)
-        response = await self._getQuerySelectSeriesIntegrate(
-            integrated_total_query_names, self._integratedInterval
-        )
-        if response == None:
-            return False
-        values = json.loads(response.text)
-        LOGGER.debug("Val: %s", values)
+        if integrated_total_query_names:
+            LOGGER.debug("Sen: %s", integrated_total_query_names)
+            response = await self._getQuerySelectSeriesIntegrate(
+                integrated_total_query_names, self._integratedInterval
+            )
+            if response == None:
+                return False
+            values = json.loads(response.text)
+            LOGGER.debug("Val: %s", values)
 
-        # We can assume the same index for integrated_query_entities/integrated_query_names
-        for idx in range(len(integrated_total_query_names)):
-            sensor = sensors[integrated_total_query_entities[idx]]
-            sensor.setValue(values[0][idx + 1])
-            sensor.setBegin(values[0][0])
+            # Row[0] is time.iso, series values start at index 1. Same None/bounds guard.
+            if isinstance(values, list):
+                for idx in range(len(integrated_total_query_names)):
+                    sensor = sensors[integrated_total_query_entities[idx]]
+                    for row in reversed(values):
+                        if (
+                            isinstance(row, list)
+                            and len(row) > idx + 1
+                            and row[idx + 1] is not None
+                        ):
+                            sensor.setValue(row[idx + 1])
+                            if row[0] is not None:
+                                sensor.setBegin(row[0])
+                            break
 
-        # Integrated (as in integral) measurements since last querie of period
-        integrated_query_names = [
-            sensors[entity].getSourceName() for entity in integrated_query_entities
-        ]
-        LOGGER.debug("Sen: %s", integrated_total_query_names)
-        # The iotawatt only know how to deal with either local timezone and UTC timezone.
-        # A local time zone different to the one set on the iotawatt would yield
-        # incorrect result. As a workaround, we use UTC.
+        # Interval-based (.wh since last update) sensors are no longer created, so
+        # the extra interval-integrate HTTP query is skipped. Keep _lastUpdateTime
+        # rounded to 5s for callers of getLastUpdateTime().
         now = datetime.now(tz=timezone.utc)
-
-        # The iotawatt only supports rounded seconds. We also round to the nearest 5s
-        seconds = now.second
-        # Difference will be the remainder from a whole 5 seconds
-        diff = seconds % 5
+        diff = now.second % 5
         now -= timedelta(seconds=diff, microseconds=now.microsecond)
-
-        if lastUpdate is None:
-            lastUpdate = (
-                now - timedelta(seconds=timespan)
-                if self._lastUpdateTime is None
-                else self._lastUpdateTime
-            )
-        LOGGER.debug(
-            f"Querying energy at {now.isoformat()} for the past {(now-lastUpdate).seconds}"
-        )
-        if now == lastUpdate:
-            LOGGER.warning(
-                f"Nothing to query, update() called too soon, must wait {timespan}"
-            )
-            return
-        response = await self._getQuerySelectSeriesIntegrate(
-            integrated_query_names,
-            lastUpdate.isoformat().split("+")[0] + "Z",
-            now.isoformat().split("+")[0] + "Z",
-            precision=".d3",
-        )
-        if response == None:
-            return False
-        values = json.loads(response.text)
-        LOGGER.debug("Val: %s", values)
-
-        # We can assume the same index for integrated_query_entities/integrated_query_names
-        for idx in range(len(integrated_query_names)):
-            sensor = sensors[integrated_query_entities[idx]]
-            sensor.setValue(values[0][idx + 1])
-            sensor.setBegin(values[0][0])
-
         self._lastUpdateTime = now
+
+        return True
 
     async def _getQueryShowSeries(self):
         url = "http://{}/query?show=series".format(self._ip)
         LOGGER.debug("URL: %s", url)
-        return await self._connection.get(url, self._username, self._password)
+        response = await self._connection.get(url, self._username, self._password)
+        if response is not None:
+            response.raise_for_status()
+        return response
 
     async def _getQuerySelectSeriesCurrent(self, sensor_names, timespan):
         """Get current values using Query API.
@@ -339,7 +336,10 @@ class Iotawatt:
         strSeries = ",".join(sensor_names)
         url = url + f"?select=[{strSeries}]&begin=s-{timespan}s&end=s&group={timespan}s"
         LOGGER.debug("Querying with URL %s", url)
-        return await self._connection.get(url, self._username, self._password)
+        response = await self._connection.get(url, self._username, self._password)
+        if response is not None:
+            response.raise_for_status()
+        return response
 
     async def _getQuerySelectSeriesIntegrate(
         self, sensor_names, start, end="s", group="all", precision=""
@@ -356,6 +356,8 @@ class Iotawatt:
         - d - The current day
         See also:https://docs.iotawatt.com/en/02_06_03/query.html#relative-time
         """
+        if not sensor_names:
+            return None
         url = "http://{}/query".format(self._ip)
         strSeries = f"{precision},".join(sensor_names) + precision
         url = (
@@ -363,4 +365,7 @@ class Iotawatt:
             + f"?select=[time.iso,{strSeries}]&begin={start}&end={end}&group={group}"
         )
         LOGGER.debug("Querying with URL %s", url)
-        return await self._connection.get(url, self._username, self._password)
+        response = await self._connection.get(url, self._username, self._password)
+        if response is not None:
+            response.raise_for_status()
+        return response
